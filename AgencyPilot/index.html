@@ -517,7 +517,7 @@ textarea.input{padding:12px 14px;min-height:96px}
 .rolecard.allin{border:2px solid var(--ink);background:var(--paper)}
 .rolecard.allin.on{box-shadow:inset 4px 0 0 var(--green)}
 .rolelbl{margin:var(--s5) 0 0;font-size:11px;font-weight:700;letter-spacing:.14em;color:var(--mute)}
-.totqty{display:flex;justify-content:space-between;align-items:baseline;gap:var(--s3);padding:var(--s3) var(--s4);background:var(--tint);border-top:1px solid var(--line)}
+.totqty{display:flex;justify-content:space-between;align-items:baseline;gap:var(--s3);padding:var(--s3) var(--s4);background:var(--paper);border-top:1px solid var(--ink)}
 .totqty span{font-size:11px;font-weight:700;letter-spacing:.1em;color:var(--ink2);flex:0 1 55%}
 .totqty b{font-size:17px;font-weight:700;text-align:right;min-width:0;overflow-wrap:anywhere}
 .card > .totqty,.pcard > .totqty{margin:var(--s2) calc(-1 * var(--s4)) 0}
@@ -868,7 +868,8 @@ const custTypeLabel = { SHOP: 'Shop', AGENCY: 'Other agency', OCCASIONAL: 'Occas
 const partyKind = id => { const p = party(id); if (!p) return ''; return isStaffId(id) ? (posLabel[p.position] || 'Staff') : (custTypeLabel[p.type] || 'Customer'); };
 const isAgent = id => isStaffId(id) && ['AGENT', 'PERSONAL_AGENT'].includes((staffOf(id) || {}).position);
 const needsApprovalParty = id => isStaffId(id) && ['AGENT', 'PERSONAL_AGENT', 'RETAILER'].includes((staffOf(id) || {}).position);
-const prodLabel = pr => '₹' + (pr.mrp / 100) + ' ' + pr.name;                    // rate first: "₹5 Salted Chips" — the same everywhere
+const RATE_FIRST = false;                                                               // true brings back "₹5 Salted Chips" (rate first)
+const prodLabel = pr => RATE_FIRST ? '₹' + (pr.mrp / 100) + ' ' + pr.name : pr.name + ' ₹' + (pr.mrp / 100);        // name, then rate — the same everywhere
 
 function nid(k) { S.seq[k] = (S.seq[k] || 0) + 1; return k + S.seq[k]; }
 function nextNo(k, prefix) { S.nums[k] = (S.nums[k] || 0) + 1; return prefix + '-' + S.nums[k]; }
@@ -1181,7 +1182,7 @@ function deliver(orderId, accepted, reason, token) { needTripWork((orderOf(order
   if (tokUsed(token)) return { dup: true, order: o };
   const t = tripOf(o.tripId);
   if (!t || t.status !== 'ON_ROAD' || o.status !== 'ON_ROAD') fail('This order is not out for delivery.');
-  { const nx = ACTOR.sys > 0 ? null : nextStop(t); if (nx && nx.id !== o.id) fail('Finish the earlier stop first — next is ' + orderTitle(nx) + ' (stop ' + (tripOrders(t).indexOf(nx) + 1) + ').'); }
+  { const nx = ACTOR.sys > 0 || HIDE.stopLock ? null : nextStop(t); if (nx && nx.id !== o.id) fail('Finish the earlier stop first — next is ' + orderTitle(nx) + ' (stop ' + (tripOrders(t).indexOf(nx) + 1) + ').'); }
   let accTotal = 0, allFull = true;
   for (const pid in o.alloc) {
     const a = accepted[pid] || 0;
@@ -1816,6 +1817,10 @@ const HIDE = {
   usualCamera: true,           // the pre-selected USUAL camera and its badge (the camera is chosen by hand)
   challanViewBtn: true,        // the separate VIEW CHALLAN button on the delivery challan (PRINT / VIEW CHALLAN does both)
   bulkChallanPrint: true,      // printing every customer's challan together from the office (only the loading sheet prints there)
+  startLoadingAsk: true,       // the "Start loading now? N customers pending" question after START LOADING (it goes straight to the next page)
+  pickCardValue: true,         // the ₹ ORDER VALUE row on each pick-list card (the card ends with TOTAL QUANTITY instead)
+  confirmPrintBtn: true,       // PRINT LOADING SHEET on the Confirm Loading screen (printing the sheet now happens on Pickup Ready only)
+  stopLock: true,              // "LOCKED — FINISH STOP 1 FIRST": every stop on the road can be opened and delivered in any order
 };
 /* ---- TOTAL QUANTITY: one reusable component. Sums every line by unit (BOX · LADI/JAR · PACKET/PCS), hides zeros, "10 BOX | 5 LADI". ---- */
 const UNIT_ORDER = ['BOX', 'LADI', 'JAR', 'PACKET', 'PCS'];
@@ -2059,7 +2064,9 @@ function unfinishedSheet() {
 
 /* ---- attention list (only meaningful pending work) ---- */
 function tripGo(t) {
-  if (t.status === 'LOADING') { return nav.go(!t.vehicleId ? 'pk.vehicle' : !t.driverId ? 'pk.driver' : !t.helperDone ? 'pk.helper' : 'pk.load', { tid: t.id }); }
+  if (t.status === 'LOADING') {
+    const needs = tripNeeds(t), ticked = Object.keys(needs).every(pid => t.counted[pid] != null), cams = S.cameras.some(c => c.active);
+    return nav.go(!ticked ? 'pk.load' : tripOrders(t).length > 1 && !t.stopsSet ? 'pk.stops' : !t.vehicleId ? 'pk.vehicle' : cams && !tripCams(t).length ? 'pk.camera' : !t.driverId ? 'pk.summary' : !t.helperDone ? 'pk.helper' : 'pk.confirm', { tid: t.id }); }
   if (t.status === 'READY') return nav.go('pk.ready', { tid: t.id });
   if (t.status === 'ON_ROAD') return nav.go('pk.road', { tid: t.id });
   if (t.status === 'RETURNED') return nav.go('tr.goods', { tid: t.id });
@@ -2130,9 +2137,9 @@ const todayFull = (p, E) => {
   return { hdr, body };
 };
 
-function orderRow(o, hl) {
-  const st = orderState(o), t = orderTotals(o).total, a = o.saleId ? saleTotal(saleOf(o.saleId)) : t;
-  return Row({ title: orderTitle(o), sub: [areaOf(o.partyId), o.no].filter(Boolean).join(' · '), right: rs(a), rightSub: st.due > 0 && seeBalances() ? 'DUE ' + rs(st.due) : st.text, onClick: () => nav.go('order.detail', { id: o.id }), cls: S.highlight === o.id || hl || !ORDER_SETS.DONE(o) ? 'new' : '', k: o.id });
+function orderRow(o, hl, x) {
+  x = x || {}; const st = orderState(o), t = orderTotals(o).total, a = o.saleId ? saleTotal(saleOf(o.saleId)) : t;
+  return Row({ title: (x.n ? x.n + '. ' : '') + orderTitle(o), sub: [areaOf(o.partyId), o.no, x.at ? 'delivered ' + fmtT(x.at) : ''].filter(Boolean).join(' · '), right: rs(a), rightSub: st.due > 0 && seeBalances() ? 'DUE ' + rs(st.due) : st.text, onClick: () => nav.go('order.detail', { id: o.id }), cls: S.highlight === o.id || hl || !ORDER_SETS.DONE(o) ? 'new' : '', k: o.id });
 }
 /* ---- Orders: taken orders are grouped by AREA. Loading / on the road is tracked on the Tracking screen, not here. ---- */
 const orderArea = o => areaOf(o.partyId) || 'No area';
@@ -2165,7 +2172,7 @@ route('orders.area', (p, E) => {
   const total = items.reduce((s, o) => s + orderTotals(o).total, 0);
   const body = h('div', { class: 'gap' }, items.length ? Pane(items.map(o => orderRow(o))) : Pane(Empty('No orders here.')), items.length ? h('div', { class: 'mute center', style: { fontSize: '14px' } }, plural(items.length, 'order') + ' · ' + rs(total) + ' in total') : null);
   const foot = [];
-  if (f === 'WAITING' && items.length && can('preparePickup')) foot.push(Btn('START LOADING', { kind: 'primary', icon: 'truck', onClick: () => { S.drafts.pk = { orderIds: [], area: p.area }; nav.go('pk.orders'); } }));
+  if (f === 'WAITING' && items.length && can('preparePickup')) foot.push(Btn('START LOADING', { kind: 'primary', icon: 'truck', onClick: () => { S.drafts.pk = { orderIds: items.filter(o => !(o.needsApproval && !o.approved)).map(o => o.id), area: p.area }; nav.go('pk.orders'); } }));
   if (f === 'WAITING' && trips.length && can('preparePickup')) foot.push(Btn('CONTINUE LOADING' + (trips.length > 1 ? ' (' + trips.length + ' PICKUPS)' : ''), { kind: foot.length ? 'ghost' : 'primary', onClick: () => trips.length === 1 ? tripGo(trips[0]) : nav.go('pk.list') }));
   return { title: p.area, sub: (f === 'WAITING' ? 'Waiting orders' : 'Finished orders') + ' · ' + plural(items.length, 'order'), big: true, body, foot };
 });
@@ -2285,7 +2292,7 @@ route('cart.cust', (p, E) => {
   if (mode === 'order' && area && can('preparePickup')) { const os = areaWaiting(area), cs = partiesFor(mode).filter(x => inAreaName(x, area)), pend = cs.filter(x => !openOrdersOf(x.id).length).length;
     foot.push(Btn(os.length ? 'START LOADING (' + os.length + (os.length === 1 ? ' ORDER)' : ' ORDERS)') : 'START LOADING', { kind: 'primary', icon: 'truck', disabled: !os.length, onClick: () => {
       const go = () => { S.drafts.pk = { orderIds: os.filter(o => !(o.needsApproval && !o.approved)).map(o => o.id), area }; nav.go('pk.orders'); };
-      if (pend) confirmSheet({ title: 'Start loading now?', sub: plural(os.length, 'order') + ' ready, ' + plural(pend, 'customer') + ' still pending.', yes: 'START LOADING', no: 'KEEP TAKING ORDERS', onYes: go }); else go(); } })); }
+      if (pend && !HIDE.startLoadingAsk) confirmSheet({ title: 'Start loading now?', sub: plural(os.length, 'order') + ' ready, ' + plural(pend, 'customer') + ' still pending.', yes: 'START LOADING', no: 'KEEP TAKING ORDERS', onYes: go }); else go(); } })); }
   return { title: area || C.title, sub: area ? C.title : null, step: { label: C.label, n: 1, of: C.steps }, body, foot, help: ['You are choosing who this is for.', 'Nothing is saved until the last confirm. You can go back at any time.'] };
 });
 
@@ -2442,7 +2449,10 @@ route('cust.addr', (p, E) => {
 /* ---------------------------------------------------------------------
    7b. SCREENS — Pickup preparation · Loading · Dispatch · On the road (PDF pages 12–17)
    --------------------------------------------------------------------- */
-const pkSteps = nOrders => ['orders', 'summary', 'totals', 'vehicle', 'driver', 'helper'].concat(nOrders > 1 ? ['stops'] : []).concat(['load', 'camera', 'confirm']);
+/* 1 pick orders · 2 total to pick · 3 tick the goods · 4 loading order (2+ shops) · vehicle · camera · pick list (customer cards) · driver · helper · confirm */
+const pkSteps = nOrders => ['orders', 'totals', 'load'].concat(nOrders > 1 ? ['stops'] : []).concat(['vehicle', 'camera', 'summary', 'driver', 'helper', 'confirm']);
+const afterLoad = t => tripOrders(t).length > 1 && !t.stopsSet ? 'pk.stops' : 'pk.vehicle';
+const pickAreaLabel = os => { const a = Array.from(new Set(os.map(o => areaOf(o.partyId) || 'No area'))); return a.length === 1 ? a[0] : 'Multiple areas'; };
 const PK_STEPS = t => pkSteps(t ? tripOrders(t).length : 1);
 const pkStep = (t, name) => { const s = PK_STEPS(t); return { label: 'LOADING PICKUP', n: s.indexOf(name) + 1, of: s.length }; };
 const tripSub = t => t.no + ' · ' + tripOrders(t).map(o => partyName(o.partyId)).join(', ');
@@ -2456,20 +2466,21 @@ const cancelLink = t => Btn('CANCEL THIS PICKUP', { kind: 'link', cls: 'neg', on
 /* ---- 1. select orders: from an area (START LOADING) the waiting orders of that area are listed first ---- */
 route('pk.orders', (p, E) => {
   const d = S.drafts.pk || (S.drafts.pk = { orderIds: [] });
-  const all = S.orders.filter(o => o.status === 'WAITING').sort((a, b) => a.createdAt - b.createdAt);
-  const waiting = d.area ? all.filter(o => (areaOf(o.partyId) || 'No area') === d.area) : all;
+  const all = S.orders.filter(o => o.status === 'WAITING').sort((a, b) => (d.area ? ((areaOf(a.partyId) || 'No area') === d.area ? 0 : 1) - ((areaOf(b.partyId) || 'No area') === d.area ? 0 : 1) : 0) || (areaOf(a.partyId) || '').localeCompare(areaOf(b.partyId) || '') || a.createdAt - b.createdAt);   // the area you came from first, then the other areas
+  const waiting = all;
   const ok = o => !(o.needsApproval && !o.approved), pickable = waiting.filter(ok);
   d.orderIds = d.orderIds.filter(id => all.some(o => o.id === id));
-  const n = d.orderIds.length;
-  const body = h('div', null,
-    h('div', { class: 'oq', style: { marginBottom: '12px' } }, h('div', { class: 'q' }, 'Which orders do you load now?'), h('div', { class: 'hint' }, d.area ? 'Waiting orders in ' + d.area + '. Tick the ones this pickup will carry.' : 'One pickup can carry goods for several shops. Each shop still gets its own challan.')),
+  const n = d.orderIds.length, picked = d.orderIds.map(orderOf);
+  const strip = h('div', { class: 'stickytop' }, h('div', { class: 'sumstrip' }, n ? plural(n, 'order') + ' · ' + qtyTotalText(picked.flatMap(o => o.lines)) + ' · ' + rs(picked.reduce((s, o) => s + orderTotals(o).total, 0)) : 'Tick the orders this pickup will carry'));
+  const body = h('div', null, strip,
+    h('div', { class: 'oq', style: { margin: '12px 0' } }, h('div', { class: 'q' }, 'Which orders do you load now?'), h('div', { class: 'hint' }, 'Orders from every area are listed. Tick any of them — from one area or several — to load together. Each shop still gets its own challan.')),
     waiting.length ? Pane(waiting.map(o => { const on = d.orderIds.includes(o.id), blocked = !ok(o);
       return h('button', { class: 'row' + (blocked ? ' off' : ''), type: 'button', disabled: blocked, 'aria-pressed': String(on), onClick: act(() => { d.orderIds = on ? d.orderIds.filter(i => i !== o.id) : d.orderIds.concat([o.id]); nav.refresh(); }) },
         h('span', { class: 'check' + (on ? ' on' : '') }, on ? ic('check') : null),
-        h('div', { class: 'l' }, h('div', { class: 't' }, orderTitle(o)), h('div', { class: 's' }, [areaOf(o.partyId), o.no, plural(o.lines.length, 'product'), blocked ? 'needs Manager approval' : ''].filter(Boolean).join(' · '))),
+        h('div', { class: 'l' }, h('div', { class: 't' }, orderTitle(o)), h('div', { class: 's' }, [areaOf(o.partyId) || 'No area', o.no, qtyTotalText(o.lines), blocked ? 'needs Manager approval' : ''].filter(Boolean).join(' · '))),
         h('div', { class: 'r' }, rs(orderTotals(o).total))); })) : Pane(Empty('No orders are waiting.')));
-  return { title: 'Start loading', sub: d.area || null, step: { label: 'LOADING PICKUP', n: 1, of: pkSteps(Math.max(1, n)).length }, body, help: ['Tick the orders that will travel on the same vehicle.', 'Next you see what each order contains, then choose the vehicle, driver and helper. Goods only leave the godown when you confirm loading.'],
-    foot: [Btn(n ? 'SEE WHAT TO PICK — ' + n + (n === 1 ? ' ORDER' : ' ORDERS') : 'SELECT AN ORDER', { kind: 'primary', disabled: !n, onClick: () => nav.go('pk.summary') }),
+  return { title: 'Start loading', sub: null, step: { label: 'LOADING PICKUP', n: 1, of: pkSteps(Math.max(1, n)).length }, body, help: ['Tick the orders that will travel on the same vehicle. The strip on top shows how many boxes and how much money you have ticked.', 'Next you see the total to pick, tick the goods as they come out of the godown, then choose vehicle, camera, driver and helper. Goods only leave the godown when you confirm loading.'],
+    foot: [Btn(n ? 'SEE WHAT TO PICK — ' + n + (n === 1 ? ' ORDER' : ' ORDERS') : 'SELECT AN ORDER', { kind: 'primary', disabled: !n, onClick: () => nav.go('pk.totals') }),
       pickable.length > 1 ? Btn(pickable.every(o => d.orderIds.includes(o.id)) ? 'CLEAR SELECTION' : 'SELECT ALL SHOWN', { kind: 'link', onClick: () => { const ids = pickable.map(o => o.id); d.orderIds = ids.every(i => d.orderIds.includes(i)) ? d.orderIds.filter(i => !ids.includes(i)) : Array.from(new Set(d.orderIds.concat(ids))); nav.refresh(); } }) : null] };
 });
 /* ---- 1b. pick list: one swipeable card per order ---- */
@@ -2478,17 +2489,21 @@ const pickTotals = os => { const m = {}; os.forEach(o => o.lines.forEach(l => { 
 const shortOf = total => Object.keys(total).filter(pid => avail(pid) < total[pid]);
 const noPick = () => ({ title: 'Pick list', body: Empty('No orders selected.'), foot: [Btn('SELECT ORDERS', { kind: 'primary', onClick: () => { if (UI.stack.some(e => e.name === 'pk.orders')) nav.popTo('pk.orders'); else nav.back(); } })] });
 route('pk.summary', (p, E) => {
-  const d = S.drafts.pk, os = pickOrders(); if (!d || !os.length) return noPick();
-  const cards = os.map((o, i) => h('div', { class: 'card pcard' }, h('div', { class: 'eyebrow' }, 'ORDER ' + (i + 1) + ' OF ' + os.length),
+  const tr = p.tid ? tripOf(p.tid) : null, d = S.drafts.pk;
+  const os = tr ? tripOrders(tr).slice().reverse() : pickOrders();               // on a pickup: the order you load them (the reverse of the delivery order)
+  if (!tr && (!d || !os.length)) return noPick(); if (tr && !os.length) return { title: 'Pick list', body: Empty('No orders on this pickup.') };
+  const itemsOf = o => tr ? loadItems(o) : o.lines;
+  const cards = os.map((o, i) => h('div', { class: 'card pcard' }, h('div', { class: 'eyebrow' }, (tr ? 'LOAD ' : 'ORDER ') + (i + 1) + ' OF ' + os.length),
     h('div', { class: 'pc-t' }, orderTitle(o)), h('div', { class: 'mute', style: { fontSize: '13px' } }, [areaOf(o.partyId), o.no].filter(Boolean).join(' · ')),
-    h('div', { class: 'mt8' }, o.lines.map((l, j) => KV((j + 1) + '. ' + prodLabel(prod(l.pid)), qtyText(prod(l.pid), l.base)))), TotalQty(o.lines), KV('Order value', rs(orderTotals(o).total), 'tot')));
+    h('div', { class: 'mt8' }, itemsOf(o).map((l, j) => KV((j + 1) + '. ' + prodLabel(prod(l.pid)), qtyText(prod(l.pid), l.base)))), TotalQty(itemsOf(o)), HIDE.pickCardValue ? null : KV('Order value', rs(orderTotals(o).total), 'tot')));
   const car = h('div', { class: 'pcar', role: 'group', 'aria-label': 'Orders to pick — swipe sideways' }, cards);
   const cnt = h('b', null, '1 of ' + os.length), dots = os.map((o, i) => h('i', { class: i ? '' : 'on' }));
   const go = i => { const c = cards[Math.max(0, Math.min(cards.length - 1, i))]; car.scrollTo({ left: c.offsetLeft - car.offsetLeft - (parseFloat(getComputedStyle(car).paddingLeft) || 0), behavior: 'smooth' }); };
   let cur = 0;
   car.addEventListener('scroll', () => { const step = cards.length > 1 ? cards[1].offsetLeft - cards[0].offsetLeft : 1, i = Math.max(0, Math.min(cards.length - 1, Math.round(car.scrollLeft / step))); if (i !== cur) { cur = i; cnt.textContent = (i + 1) + ' of ' + os.length; dots.forEach((x, k) => x.className = k === i ? 'on' : ''); } }, { passive: true });
   const nav2 = os.length > 1 ? h('div', { class: 'pnav' }, h('button', { class: 'btn ghost sm', type: 'button', 'aria-label': 'Previous order', onClick: () => go(cur - 1) }, ic('back')), h('div', { class: 'pmid' }, cnt, h('div', { class: 'pdots' }, dots)), h('button', { class: 'btn ghost sm', type: 'button', 'aria-label': 'Next order', onClick: () => go(cur + 1) }, ic('next'))) : null;
-  const body = h('div', { class: 'gap' }, h('div', { class: 'oq' }, h('div', { class: 'q' }, 'What to pick'), h('div', { class: 'hint' }, os.length > 1 ? 'One card per customer — swipe sideways to see each order. The total of everything is on the next screen.' : 'The goods for this order. The total is on the next screen.')), car, nav2);
+  const body = h('div', { class: 'gap' }, h('div', { class: 'oq' }, h('div', { class: 'q' }, 'What to pick'), h('div', { class: 'hint' }, tr ? (os.length > 1 ? 'One card per customer, in the order you load them (the numbers you tapped). Swipe sideways.' : 'The goods for this order.') : os.length > 1 ? 'One card per customer — swipe sideways to see each order. The total of everything is on the next screen.' : 'The goods for this order. The total is on the next screen.')), car, nav2);
+  if (tr) return { title: 'Pick list', sub: tr.no + ' · ' + plural(os.length, 'order'), step: pkStep(tr, 'summary'), body, foot: [Btn('NEXT — CHOOSE THE DRIVER', { kind: 'primary', onClick: () => nav.go('pk.driver', { tid: tr.id }) }), cancelLink(tr)] };
   return { title: 'Pick list', sub: plural(os.length, 'order') + (d.area ? ' · ' + d.area : ''), step: { label: 'LOADING PICKUP', n: 2, of: pkSteps(os.length).length }, body,
     foot: [Btn(os.length > 1 ? 'SEE ALL TOGETHER' : 'SEE THE TOTAL', { kind: 'primary', onClick: () => nav.go('pk.totals') })] };
 });
@@ -2496,13 +2511,12 @@ route('pk.totals', (p, E) => {
   const d = S.drafts.pk, os = pickOrders(); if (!d || !os.length) return noPick();
   const total = pickTotals(os), shorts = shortOf(total);
   const body = h('div', { class: 'gap' }, h('div', { class: 'oq' }, h('div', { class: 'q' }, 'All together'), h('div', { class: 'hint' }, 'Everything these ' + plural(os.length, 'order') + ' need from the godown.')),
-    h('div', { class: 'card ptot' }, h('div', { class: 'eyebrow' }, plural(os.length, 'order').toUpperCase() + (d.area ? ' · ' + d.area.toUpperCase() : '')),
+    h('div', { class: 'card ptot' }, h('div', { class: 'eyebrow' }, plural(os.length, 'order').toUpperCase() + ' · ' + pickAreaLabel(os).toUpperCase()),
       Object.keys(total).map((pid, pi) => { const pr = prod(pid), short = avail(pid) < total[pid];
-        return h('div', { class: 'pt-line' + (short ? ' short' : '') }, h('div', { class: 'pt-n' }, (pi + 1) + '. ' + prodLabel(pr), h('div', { class: 'pt-s' }, short ? 'Godown has only ' + qtyText(pr, avail(pid)) : baseText(pr, total[pid]))), h('div', { class: 'pt-q' }, qtyText(pr, total[pid]))); })),
-    h('div', { class: 'pane' }, TotalQty(Object.keys(total).map(pid => ({ pid, base: total[pid] })))),
+        return h('div', { class: 'pt-line' + (short ? ' short' : '') }, h('div', { class: 'pt-n' }, (pi + 1) + '. ' + prodLabel(pr), h('div', { class: 'pt-s' }, short ? 'Godown has only ' + qtyText(pr, avail(pid)) : baseText(pr, total[pid]))), h('div', { class: 'pt-q' }, qtyText(pr, total[pid]))); }), TotalQty(Object.keys(total).map(pid => ({ pid, base: total[pid] })))),
     shorts.length ? h('div', { class: 'aside bad' }, h('b', null, plural(shorts.length, 'product') + ' short in the godown. '), 'Fix the stock count or the orders first. You come straight back here.') : null);
-  return { title: 'Total to pick', sub: plural(os.length, 'order') + (d.area ? ' · ' + d.area : ''), step: { label: 'LOADING PICKUP', n: 3, of: pkSteps(os.length).length }, body,
-    foot: [shorts.length ? Btn('FIX STOCK FIRST', { kind: 'primary', onClick: () => nav.go('pk.shortage') }) : Btn('CONTINUE — CHOOSE THE VEHICLE', { kind: 'primary', onClick: () => { const t = prepareTrip(d.orderIds); t.fromArea = d.area || null; delete S.drafts.pk; nav.go('pk.vehicle', { tid: t.id }); } })] };
+  return { title: 'Total to pick', sub: plural(os.length, 'order') + ' · ' + pickAreaLabel(os), step: { label: 'LOADING PICKUP', n: 2, of: pkSteps(os.length).length }, body,
+    foot: [shorts.length ? Btn('FIX STOCK FIRST', { kind: 'primary', onClick: () => nav.go('pk.shortage') }) : Btn('CONTINUE — TICK THE GOODS', { kind: 'primary', onClick: () => { const t = prepareTrip(d.orderIds); t.fromArea = d.area || null; delete S.drafts.pk; nav.go('pk.load', { tid: t.id }); } })] };
 });
 function reduceLineSheet(o, pid) {                                       // lower one product of one waiting order (stock is short)
   const pr = prod(pid), line = o.lines.find(l => l.pid === pid), units = {}; breakdown(pr, line.base).forEach(x => units[x[0]] = x[1]);
@@ -2534,8 +2548,8 @@ const backToOrders = t => { if (t && t.status === 'LOADING') { const ids = t.ord
 route('pk.vehicle', (p, E) => {
   const t = tripOf(p.tid);
   const body = h('div', null, tripBar(t), h('div', { class: 'mt12' }, pickList(E, { placeholder: 'Search vehicle', empty: S.vehicles.some(vehLive) ? 'No vehicle found.' : 'No vehicle yet. Add one in More → Settings → Vehicles.', items: () => S.vehicles.filter(vehLive), text: v => v.reg + ' ' + v.label,
-    render: v => { const busy = busyVehicle(v.id, t.id), on = t.vehicleId === v.id, al = vehAlerts(v).filter(a => a.kind === 'expired'); return Row({ title: v.reg, sub: v.label + (al.length ? ' · ' + al[0].text : ''), chip: busy ? 'ON ANOTHER JOB' : on ? 'SELECTED' : null, tone: busy ? 'bad' : 'ok', cls: busy ? 'off' : '', onClick: busy ? null : () => { setTripPart(t.id, 'vehicleId', v.id); nav.go('pk.driver', { tid: t.id }); } }); } })));
-  return { title: 'Pick Vehicle', step: pkStep(t, 'vehicle'), body, onBack: () => backToOrders(t), help: 'Choose the vehicle that will carry these orders. A vehicle already on another job is greyed out. Back returns to the pick list.', foot: [t.vehicleId ? Btn('NEXT', { kind: 'primary', onClick: () => nav.go('pk.driver', { tid: t.id }) }) : null, cancelLink(t)] };
+    render: v => { const busy = busyVehicle(v.id, t.id), on = t.vehicleId === v.id, al = vehAlerts(v).filter(a => a.kind === 'expired'); return Row({ title: v.reg, sub: v.label + (al.length ? ' · ' + al[0].text : ''), chip: busy ? 'ON ANOTHER JOB' : on ? 'SELECTED' : null, tone: busy ? 'bad' : 'ok', cls: busy ? 'off' : '', onClick: busy ? null : () => { setTripPart(t.id, 'vehicleId', v.id); nav.go('pk.camera', { tid: t.id }); } }); } })));
+  return { title: 'Pick Vehicle', step: pkStep(t, 'vehicle'), body, help: 'Choose the vehicle that will carry these orders. A vehicle already on another job is greyed out. Back returns to the pick list.', foot: [t.vehicleId ? Btn('NEXT', { kind: 'primary', onClick: () => nav.go('pk.camera', { tid: t.id }) }) : null, cancelLink(t)] };
 });
 /* ---- 3. driver (required), then helper (can be skipped): a centred title and search pill that glide to the top when you tap them ---- */
 /* ---- inline search-and-pick: a title, a search pill with a × inside it, and a dropdown card right under the pill (no full-screen takeover, nothing hides under the browser bar) ---- */
@@ -2561,7 +2575,7 @@ function crewPicker(p, E, kind) {
   const t = tripOf(p.tid), D = kind === 'D', key = D ? 'driverId' : 'helperId', word = D ? 'driver' : 'helper';
   const pool = () => S.staff.filter(s => s.active && (D ? s.driver : s.position === 'HELPER') && s.id !== (D ? t.helperId : t.driverId));
   const recent = () => { const seen = []; S.trips.slice().sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)).forEach(x => { if (x[key] && !seen.includes(x[key])) seen.push(x[key]); }); const ids = new Set(pool().map(s => s.id)); return seen.filter(id => ids.has(id)).map(staffOf).slice(0, 5); };
-  const goNext = () => { if (D) nav.go('pk.helper', { tid: t.id }); else { t.helperDone = true; nav.go(tripOrders(t).length > 1 ? 'pk.stops' : 'pk.load', { tid: t.id }); } };
+  const goNext = () => { if (D) nav.go('pk.helper', { tid: t.id }); else { t.helperDone = true; nav.go('pk.confirm', { tid: t.id }); } };
   const pick = s => { setTripPart(t.id, key, s.id); goNext(); };
   const row = s => { const busy = busyStaff(s.id, t.id), on = t[key] === s.id;
     return Row({ title: s.name, sub: posLabel[s.position] + (D ? ' · can drive' : ''), chip: busy ? 'ON ANOTHER PICKUP' : on ? 'SELECTED' : null, tone: busy ? 'bad' : 'ok', cls: busy ? 'off' : '', onClick: busy ? null : () => pick(s) }); };
@@ -2585,7 +2599,7 @@ function crewPickerOld(p, E, kind) {
   const t = tripOf(p.tid), D = kind === 'D', key = D ? 'driverId' : 'helperId', word = D ? 'driver' : 'helper';
   const pool = () => S.staff.filter(s => s.active && (D ? s.driver : s.position === 'HELPER') && s.id !== (D ? t.helperId : t.driverId));
   const recent = () => { const seen = []; S.trips.slice().sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)).forEach(x => { if (x[key] && !seen.includes(x[key])) seen.push(x[key]); }); const ids = new Set(pool().map(s => s.id)); return seen.filter(id => ids.has(id)).map(staffOf).slice(0, 5); };
-  const goNext = () => { if (D) nav.go('pk.helper', { tid: t.id }); else { t.helperDone = true; nav.go(tripOrders(t).length > 1 ? 'pk.stops' : 'pk.load', { tid: t.id }); } };
+  const goNext = () => { if (D) nav.go('pk.helper', { tid: t.id }); else { t.helperDone = true; nav.go('pk.confirm', { tid: t.id }); } };
   const pick = s => { setTripPart(t.id, key, s.id); goNext(); };
   const row = s => { const busy = busyStaff(s.id, t.id), on = t[key] === s.id;
     return Row({ title: s.name, sub: posLabel[s.position] + (D ? ' · can drive' : ''), chip: busy ? 'ON ANOTHER PICKUP' : on ? 'SELECTED' : null, tone: busy ? 'bad' : 'ok', cls: busy ? 'off' : '', onClick: busy ? null : () => pick(s) }); };
@@ -2620,12 +2634,12 @@ function stopsArrows(p, E) {
     Pane(os.map((o, i) => h('div', { class: 'row' }, h('span', { class: 'chip' }, i + 1), h('div', { class: 'l' }, h('div', { class: 't' }, orderTitle(o)), h('div', { class: 's' }, areaOf(o.partyId))),
       h('button', { class: 'btn ghost sm', type: 'button', style: { minWidth: '48px', padding: 0 }, disabled: i === 0, 'aria-label': 'Move up', onClick: act(() => { reorderStops(t.id, o.id, -1); nav.refresh(); }) }, ic('up')),
       h('button', { class: 'btn ghost sm', type: 'button', style: { minWidth: '48px', padding: 0 }, disabled: i === os.length - 1, 'aria-label': 'Move down', onClick: act(() => { reorderStops(t.id, o.id, 1); nav.refresh(); }) }, ic('down'))))));
-  return { title: 'Delivery order', step: pkStep(t, 'stops'), body, foot: [Btn('CONTINUE', { kind: 'primary', onClick: () => nav.go('pk.load', { tid: t.id }) })] };
+  return { title: 'Delivery order', step: pkStep(t, 'stops'), body, foot: [Btn('CONTINUE', { kind: 'primary', onClick: () => { t.stopsSet = true; nav.go('pk.vehicle', { tid: t.id }); } })] };
 }
 /* tap the shops in LOADING order: 1st tapped goes to the FRONT of the vehicle, the last tapped sits by the DOOR and is the FIRST delivery */
 function setStopOrder(tid, ids) { need('preparePickup');
   const t = tripOf(tid); if (!t || t.status !== 'LOADING') fail('This pickup can no longer be changed.');
-  t.orderIds = ids.concat(t.orderIds.filter(i => !ids.includes(i)));
+  t.orderIds = ids.concat(t.orderIds.filter(i => !ids.includes(i))); t.stopsSet = true;
 }
 function stopsTap(p, E) {
   const t = tripOf(p.tid), os = tripOrders(t), seq = E.st.seq || (E.st.seq = []);
@@ -2639,7 +2653,7 @@ function stopsTap(p, E) {
   const body = h('div', { class: 'gap' }, h('div', { class: 'oq' }, h('div', { class: 'q' }, 'TAP IN LOADING ORDER'), h('div', { class: 'hint' }, 'Tap the 1st shop to load at the front of the vehicle. The last one tapped loads near the door and is the 1st delivery.')),
     h('div', null, h('div', { class: 'sec' }, h('span', null, seq.length + ' of ' + os.length + ' tapped'), seq.length ? Btn('RESET', { kind: 'link', cls: 'sm', onClick: () => { seq.length = 0; nav.refresh(); } }) : null), Pane(rows)));
   return { title: 'Loading order', step: pkStep(t, 'stops'), body, help: 'Tap the shops in the order you load them. Tap a numbered shop again to remove it — the numbers after it move down. The delivery order is worked out for you: the last shop loaded is delivered first.',
-    foot: [Btn(all ? 'CONTINUE' : 'TAP EVERY SHOP FIRST', { kind: 'primary', disabled: !all, onClick: () => { setStopOrder(t.id, seq.slice().reverse()); nav.go('pk.load', { tid: t.id }); } })] };
+    foot: [Btn(all ? 'CONTINUE' : 'TAP EVERY SHOP FIRST', { kind: 'primary', disabled: !all, onClick: () => { setStopOrder(t.id, seq.slice().reverse()); nav.go('pk.vehicle', { tid: t.id }); } })] };
 }
 route('pk.stops', (p, E) => HIDE.stopArrows ? stopsTap(p, E) : stopsArrows(p, E));
 
@@ -2658,16 +2672,16 @@ route('pk.load', (p, E) => {
       h('div', { class: 'l' }, h('div', { class: 't' }, (pi + 1) + '. ' + prodLabel(pr)), h('div', { class: 's' }, ok ? 'Loaded ✓' : 'Put on the vehicle')), h('div', { class: 'r', style: { fontSize: '15px', fontWeight: 700, maxWidth: '46%', textAlign: 'right' } }, qtyText(pr, needs[pid]))); });
   const body = h('div', null, loadStrip, tripBar(t), h('div', { class: 'oq mt12', style: { marginBottom: '12px' } }, h('div', { class: 'q' }, 'Loading list'), h('div', { class: 'hint' }, 'Tick each product as it goes on the vehicle. ' + done + ' of ' + pids.length + ' ticked.')), Pane(rows), h('div', { class: 'pane mt12' }, TotalQty(allItems)),
     h('div', { class: 'mt12' }, Btn(allOk ? 'UNTICK ALL' : 'TICK ALL', { kind: 'link', onClick: () => { if (allOk) pids.forEach(pid => delete t.counted[pid]); else pids.forEach(pid => { if (t.counted[pid] == null && avail(pid) >= needs[pid]) t.counted[pid] = needs[pid]; }); nav.refresh(); } })));
-  return { title: 'Loading list', step: pkStep(t, 'load'), body, help: ['This is the combined list of everything the selected orders need.', 'To change a quantity, change it in that customer’s order, not here. Nothing leaves the godown until you confirm.'],
-    foot: [Btn(allOk ? 'CONTINUE' : 'TICK EVERY PRODUCT FIRST', { kind: 'primary', disabled: !allOk, onClick: () => nav.go(diffs.length ? 'pk.mismatch' : 'pk.camera', { tid: t.id }) }), cancelLink(t)] };
+  return { title: 'Loading list', step: pkStep(t, 'load'), body, onBack: () => backToOrders(t), help: ['This is the combined list of everything the selected orders need.', 'To change a quantity, change it in that customer’s order, not here. Nothing leaves the godown until you confirm.'],
+    foot: [Btn(allOk ? 'CONTINUE' : 'TICK EVERY PRODUCT FIRST', { kind: 'primary', disabled: !allOk, onClick: () => nav.go(diffs.length ? 'pk.mismatch' : afterLoad(t), { tid: t.id }) }), cancelLink(t)] };
 });
 route('pk.mismatch', (p, E) => {
   const t = tripOf(p.tid), diffs = loadDiffs(t), extra = diffs.some(d => d.counted > d.needed);
-  if (!diffs.length) return { title: 'Counts match', body: Empty('Everything matches now.'), foot: [Btn('CONTINUE', { kind: 'primary', onClick: () => nav.replace('pk.camera', { tid: t.id }) })] };
+  if (!diffs.length) return { title: 'Counts match', body: Empty('Everything matches now.'), foot: [Btn('CONTINUE', { kind: 'primary', onClick: () => nav.replace(afterLoad(t), { tid: t.id }) })] };
   const body = h('div', { class: 'gap' }, h('div', { class: 'oq' }, h('div', { class: 'q' }, 'What you counted is different')),
     diffs.map(d => { const pr = prod(d.pid); return h('div', { class: 'card' }, h('b', null, prodLabel(pr)), KV('Orders need', qtyText(pr, d.needed)), KV('You counted', qtyText(pr, d.counted)), KV(d.counted < d.needed ? 'Short by' : 'Extra by', h('b', { class: 'red' }, qtyText(pr, Math.abs(d.needed - d.counted))))); }),
     extra ? h('div', { class: 'card' }, 'You cannot load more than the orders need. Recount the extra goods.') : h('div', { class: 'card' }, h('b', null, 'If you load only what you counted: '), 'the shortage is taken from the last shop on the route first. Their challan is updated and the old version is kept in its history.'));
-  return { title: 'Mismatch', step: pkStep(t, 'load'), body, foot: [!extra ? Btn('LOAD ONLY WHAT I COUNTED', { kind: 'primary', onClick: () => { resolveShortLoading(t.id); toast('Orders updated'); nav.replace('pk.camera', { tid: t.id }); } }) : null, Btn('RECOUNT', { kind: extra ? 'primary' : 'ghost', onClick: () => nav.back() })] };
+  return { title: 'Mismatch', step: pkStep(t, 'load'), body, foot: [!extra ? Btn('LOAD ONLY WHAT I COUNTED', { kind: 'primary', onClick: () => { resolveShortLoading(t.id); toast('Orders updated'); nav.replace(afterLoad(t), { tid: t.id }); } }) : null, Btn('RECOUNT', { kind: extra ? 'primary' : 'ghost', onClick: () => nav.back() })] };
 });
 function camSheet(t, mode) {                                       // 'main' = pick the main camera · 'more' = tick extra cameras
   const cams = S.cameras.filter(c => c.active), cur = tripCams(t), main = cur[0] || null;
@@ -2697,7 +2711,7 @@ route('pk.camera', (p, E) => {
     more.length ? h('div', null, Sec('Also seen by'), Pane(more.map(camRow))) : null,
     main && cams.length > 1 ? h('div', { class: 'mt12' }, Btn(more.length ? 'CHANGE THE EXTRA CAMERAS' : '+ ADD MORE CAMERAS (OPTIONAL)', { kind: 'link', onClick: () => camSheet(t, 'more') })) : null));
   return { title: 'Camera', step: pkStep(t, 'camera'), body, help: 'Choose the camera that was watching while the vehicle was loaded, so the footage can be found later. Add more cameras only if they could also see the vehicle.',
-    foot: [Btn(cams.length && !main ? 'PICK A CAMERA FIRST' : 'CONTINUE', { kind: 'primary', disabled: !!cams.length && !main, onClick: () => nav.go('pk.confirm', { tid: t.id }) }), cancelLink(t)] };
+    foot: [Btn(cams.length && !main ? 'PICK A CAMERA FIRST' : 'CONTINUE', { kind: 'primary', disabled: !!cams.length && !main, onClick: () => nav.go('pk.summary', { tid: t.id }) }), cancelLink(t)] };
 });
 
 /* ---- 7. confirm loading ---- */
@@ -2709,7 +2723,7 @@ route('pk.confirm', (p, E) => {
     Sec('Loaded products'), Pane(pids.map((pid, i) => Row({ title: (i + 1) + '. ' + prodLabel(prod(pid)), right: qtyText(prod(pid), t.counted[pid]) + ' ✓' })).concat([h('div', { class: 'totqty' }, h('span', null, 'TOTAL'), h('b', null, plural(pids.length, 'product') + ' · ' + qtyTotalText(items)))])));
   return { title: 'Confirm Loading', step: pkStep(t, 'confirm'), body, help: ['Confirming loading moves these goods from godown stock to the selected pickup.', 'After this, the stock is counted as being on the vehicle until it is delivered or brought back.'],
     foot: [Btn('CONFIRM LOADING', { kind: 'primary', onClick: () => { confirmLoading(t.id, 'ld-' + t.id); nav.reset([['today'], ['pk.ready', { tid: t.id }]], 'fwd'); toast('Loading confirmed — stock moved to ' + vehOf(t.vehicleId).reg); } }),
-      Btn(HIDE.bulkChallanPrint ? 'PRINT LOADING SHEET' : 'PRINT', { kind: 'dark', icon: 'print', onClick: () => HIDE.bulkChallanPrint ? nav.go('pk.sheet', { tid: t.id }) : nav.go('print', { docs: [['MANIFEST', t.id]].concat(tripOrders(t).map(o => ['DC', o.dcId])), start: 0 }) }), cancelLink(t)] };
+      HIDE.confirmPrintBtn ? null : Btn(HIDE.bulkChallanPrint ? 'PRINT LOADING SHEET' : 'PRINT', { kind: 'dark', icon: 'print', onClick: () => HIDE.bulkChallanPrint ? nav.go('pk.sheet', { tid: t.id }) : nav.go('print', { docs: [['MANIFEST', t.id]].concat(tripOrders(t).map(o => ['DC', o.dcId])), start: 0 }) }), cancelLink(t)] };
 });
 route('pk.ready', (p, E) => {
   const t = tripOf(p.tid);
@@ -2760,12 +2774,12 @@ route('pk.road', (p, E) => {
       h('div', { style: { display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'baseline', gap: '2px 12px' } }, h('div', null, [areaOf(o.partyId), dc && dc.no].filter(Boolean).join(' · ')), h('b', { style: { whiteSpace: 'nowrap', fontSize: isNext ? '20px' : '17px' } }, qtyTotalText(loadItems(o)))),
       h('div', { style: { fontSize: '14px', marginTop: '4px', opacity: .85 } }, c && c.addr ? addrLine(c) : ''),
       h('div', { class: 'mt8', style: { fontSize: isNext ? '22px' : '18px', fontWeight: 700 } }, rs(orderTotals(o).total)),
-      h('div', { class: 'gap mt16' }, isNext ? Btn('OPEN ORDER', { kind: 'primary', onClick: () => nav.go('dl.detail', { oid: o.id }) }) : Btn('LOCKED — FINISH STOP ' + nxIdx + ' FIRST', { kind: 'dark', disabled: true }),
+      h('div', { class: 'gap mt16' }, isNext || HIDE.stopLock ? Btn('OPEN ORDER', { kind: isNext ? 'primary' : 'dark', onClick: () => nav.go('dl.detail', { oid: o.id }) }) : Btn('LOCKED — FINISH STOP ' + nxIdx + ' FIRST', { kind: 'dark', disabled: true }),
         h('div', { class: 'btnrow split' }, c && c.addr && mapsUrl(c) ? Btn('MAPS', { kind: 'ghost', cls: 'sm', icon: 'nav', onClick: () => openMaps(c), aria: 'Open maps' }) : null, c && custPhones(c).length ? Btn('CALL', { kind: 'ghost', cls: 'sm', icon: 'phone', onClick: () => dial(c), aria: 'Call ' + partyName(o.partyId) }) : null)))); };
   if (nx) body.append(stopCard(nx, true));
   else body.append(h('div', { class: 'pane' }, h('div', { class: 'pad center' }, h('div', { style: { fontSize: '22px', fontWeight: 700 } }, 'All stops done ✓'), h('div', { class: 'mt8 mute' }, 'Go back to the godown for the return check.'))));
   later.forEach(o => body.append(stopCard(o, false)));
-  if (done.length) { body.append(Sec('Done')); body.append(Pane(done.map(o => orderRow(o)))); }
+  if (done.length) { const dAt = o => { const dv = S.deliveries.find(x => x.orderId === o.id); return dv ? new Date(dv.at) : null; }; body.append(Sec('Done — in the order delivered')); body.append(Pane(done.slice().sort((a, b) => (dAt(a) || 0) - (dAt(b) || 0)).map((o, i) => orderRow(o, false, { n: i + 1, at: dAt(o) })))); }
   const free = freeGoods(t), side = t.sideSaleIds.length;
   if (Object.keys(free).length && (done.length || !nx)) body.append(h('div', { class: 'card' }, h('b', null, 'Goods left on the pickup'), h('div', { class: 'mute', style: { fontSize: '14px' } }, Object.keys(free).map(pid => qtyText(prod(pid), free[pid]) + ' ' + prod(pid).name).join(' · ')), h('div', { class: 'mt12' }, Btn('WHAT TO DO WITH THEM?', { kind: 'dark', cls: 'sm', onClick: () => nav.go('pk.left', { tid: t.id }) }))));
   if (t.unsafe.length) body.append(h('div', { class: 'card' }, h('b', null, 'Not sellable on board: '), t.unsafe.map(u => qtyText(prod(u.pid), u.base) + ' ' + prod(u.pid).name + ' (' + u.kind.toLowerCase() + ')').join(', '), h('div', { class: 'mute', style: { fontSize: '13px' } }, 'These can never be sold. They come back to the godown as held goods.')));
@@ -2794,7 +2808,7 @@ route('pk.left', (p, E) => {
 route('dl.detail', (p, E) => {
   const o = orderOf(p.oid), t = tripOf(o.tripId), c = party(o.partyId);
   if (o.status !== 'ON_ROAD') return { title: orderTitle(o), body: h('div', { class: 'gap' }, Empty('This order is already ' + orderState(o).text.toLowerCase() + '.')), foot: [Btn('OPEN ORDER', { kind: 'primary', onClick: () => nav.replace('order.detail', { id: o.id }) })] };
-  { const nx = nextStop(t); if (nx && nx.id !== o.id) return { title: 'Stop ' + (tripOrders(t).indexOf(o) + 1), sub: orderTitle(o), center: true, body: h('div', { class: 'gap center' }, h('div', { class: 'donemark' }, ic('lock')), h('div', { class: 'big' }, 'Locked'), h('div', { class: 'mute' }, 'Finish ' + orderTitle(nx) + ' (stop ' + (tripOrders(t).indexOf(nx) + 1) + ') first. The shops are visited one after the other.')), foot: [Btn('GO TO THE NEXT STOP', { kind: 'primary', onClick: () => nav.replace('dl.detail', { oid: nx.id }) })] }; }
+  { const nx = HIDE.stopLock ? null : nextStop(t); if (nx && nx.id !== o.id) return { title: 'Stop ' + (tripOrders(t).indexOf(o) + 1), sub: orderTitle(o), center: true, body: h('div', { class: 'gap center' }, h('div', { class: 'donemark' }, ic('lock')), h('div', { class: 'big' }, 'Locked'), h('div', { class: 'mute' }, 'Finish ' + orderTitle(nx) + ' (stop ' + (tripOrders(t).indexOf(nx) + 1) + ') first. The shops are visited one after the other.')), foot: [Btn('GO TO THE NEXT STOP', { kind: 'primary', onClick: () => nav.replace('dl.detail', { oid: nx.id }) })] }; }
   const tot = orderTotals(o), allocRows = tot.rows.filter(r => o.alloc[r.pid] != null);
   const rows = Object.keys(o.alloc).filter(pid => o.alloc[pid] > 0).map(pid => ({ pid, base: o.alloc[pid], units: o.lines.find(l => l.pid === pid) && o.lines.find(l => l.pid === pid).base === o.alloc[pid] ? o.lines.find(l => l.pid === pid).units : {}, rate: o.prices[pid], amt: o.alloc[pid] * o.prices[pid] }));
   const tt = totalsOf(rows.map(r => ({ pid: r.pid, base: r.base, units: r.units })), o.prices);
@@ -3181,7 +3195,7 @@ function khBalance(pid, E) {
 function paymentDetails(pid, x) {                  // the notes the customer handed over — a second step, not part of the card
   const y = x.pay, d = y.details.denoms, l = denomLines(d), total = l.reduce((s, r) => s + r.amt, 0) + (d.coins || 0);
   openSheet({ title: 'Payment details', sub: rs(y.amount) + ' cash · ' + fmtD(y.at), actions: [Btn('BACK TO RECEIPT', { kind: 'primary', onClick: () => receiptSheet(pid, x) }), sheetClose('CLOSE')],
-    body: h('div', { class: 'rd-kv' }, l.map(r => KV('₹' + r.k + ' notes', r.n + ' × ₹' + r.k + ' = ' + rs(r.amt))), d.coins ? KV('Coins / small change', rs(d.coins)) : null, KV('Total counted', rs(total), 'tot')) });
+    body: h('div', { class: 'rd-kv' }, l.map(r => KV('₹' + r.k + ' × ' + r.n + ' =', rs(r.amt) + '/-')), d.coins ? KV('Coins / small change', rs(d.coins) + '/-') : null, KV('Total counted', rs(total) + '/-', 'tot')) });
 }
 function receiptSheet(pid, x) {
   const e = x.e, y = x.pay, s = x.sale, st = receiptStatus(x);
@@ -5317,7 +5331,7 @@ function driverHome(p, E) {
         h('div', { class: 'gap mt16' }, Btn('OPEN ORDER', { kind: 'primary', onClick: () => nav.go('dl.detail', { oid: nx.id }) }), h('div', { class: 'btnrow split' }, c && c.addr && mapsUrl(c) ? Btn('MAPS', { kind: 'ghost', icon: 'nav', onClick: () => openMaps(c) }) : null, c && c.phone ? Btn('CALL', { kind: 'ghost', icon: 'phone', onClick: () => dial(c) }) : null)))));
     } else body.append(h('div', { class: 'pane' }, h('div', { class: 'pad center' }, h('div', { style: { fontSize: '22px', fontWeight: 700 } }, 'All stops done ✓'), h('div', { class: 'mt8 mute' }, 'Goods that were not accepted are still on the vehicle.'))));
     const later = os.filter(o => o.status === 'ON_ROAD' && o !== nx);
-    if (later.length) body.append(Sec('Then'), Pane(later.map(o => Row({ title: orderTitle(o), sub: (chalOf(o.dcId) ? chalOf(o.dcId).no + ' · ' : '') + stopQty(o) }))));
+    if (later.length) body.append(Sec('Then'), Pane(later.map(o => Row({ title: orderTitle(o), sub: (chalOf(o.dcId) ? chalOf(o.dcId).no + ' · ' : '') + stopQty(o), onClick: HIDE.stopLock ? () => nav.go('dl.detail', { oid: o.id }) : null }))));
     const collect = S.sales.filter(x => x.tripId === t.id && x.partyId && saleDue(x) > 0 && !x.dueMarked);
     if (collect.length) body.append(Sec('Money to collect'), attnBox(collect.map(x => ({ n: 1, text: 'Collect ' + rs(saleDue(x)), sub: partyName(x.partyId), tone: 'red', go: () => nav.go('col.home', { sid: x.id }) }))));
     const free = freeGoods(t);
